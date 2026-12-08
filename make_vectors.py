@@ -4,6 +4,9 @@ Run from this folder with: python make_vectors.py
 Inputs are the supplied CSV files and external.parquet (built once by
 fetch_external.py: EDGAR business text embedded locally with three approved
 models at the handout's exact revisions). No network access is needed here.
+
+The settings below default to the configuration that scored best in local
+2025 holdouts; eval_auc.py --sweep compares alternatives.
 """
 from pathlib import Path
 
@@ -17,11 +20,24 @@ ROOT = Path(__file__).resolve().parent
 K = 16
 CF_DIM = 4              # collaborative (holdings) coordinates
 SEM_DIM = K - CF_DIM    # semantic (text) coordinates
-# Listings with no holdings history get a name-matched copy of another stock's
-# collaborative coordinates, which is noisy. Their CF block is shrunk by this
-# factor so the cosine for them is driven mostly by the semantic block.
-# (Only the 2026 listings are affected; they are not candidates in Test 3.)
+# Listings with no holdings history get an estimated collaborative block, which
+# is noisy. It is shrunk by this factor so their cosine is driven mostly by the
+# semantic block. (Only the 2026 listings are affected; they are not candidates
+# in Test 3.)
 COLD_CF_WEIGHT = 0.15
+# How a listing without holdings gets its collaborative block:
+#   "ngram": copy the stock whose ticker + name is the closest character match
+#   "knn"  : similarity-weighted average of the collaborative vectors of the
+#            KNN_K most text-similar observed stocks (softmax temperature KNN_TAU)
+COLD_METHOD = "ngram"
+KNN_K = 10
+KNN_TAU = 0.05
+# Multiplies the whole collaborative block (managers and stocks) relative to the
+# semantic block; 1.0 = equal weight.
+CF_BLOCK_WEIGHT = 1.0
+# Weights used when averaging a manager's holdings text embeddings:
+#   "count" (quarters held), "logvalue", "sqrtshare", or "recency"
+PROFILE_WEIGHT = "count"
 
 MODELS = {
     "bge": ("BAAI/bge-base-en-v1.5", "70e8c52057794ed37381f7da00a03097927500a7"),
@@ -79,6 +95,65 @@ def load_embeddings(companies):
     return np.hstack(parts) / np.sqrt(len(parts))
 
 
+def profile_matrix(holdings, manager_index, stock_index, mode):
+    """Manager x stock weights used to average a manager's holdings embeddings."""
+    out = np.zeros((len(manager_index), len(stock_index)), dtype=np.float64)
+    rows = holdings.manager_id.map(manager_index).to_numpy()
+    cols = holdings.stock_id.map(stock_index).to_numpy()
+    values = holdings.value_usd.to_numpy(dtype=np.float64)
+    if mode == "count":
+        weights = np.ones(len(holdings))
+    elif mode == "logvalue":
+        weights = np.log1p(np.maximum(values, 0.0))
+    elif mode == "sqrtshare":
+        totals = holdings.groupby(["manager_id", "quarter_end"]).value_usd.transform("sum")
+        weights = np.sqrt(np.maximum(values, 0.0) / np.maximum(totals.to_numpy(dtype=np.float64), 1.0))
+    elif mode == "recency":
+        order = {q: i + 1 for i, q in enumerate(sorted(holdings.quarter_end.unique()))}
+        weights = holdings.quarter_end.map(order).to_numpy(dtype=np.float64)
+    else:
+        raise ValueError(f"unknown profile weighting {mode!r}")
+    np.add.at(out, (rows, cols), weights)
+    return out
+
+
+def fill_cold_cf(stock_cf, observed, historical, companies, embeddings, method, knn_k, knn_tau):
+    """Give stocks with no holdings a collaborative block (rows of unit length)."""
+    stock_cf = stock_cf.copy()
+    prior = stock_cf[observed].mean(axis=0)
+    cold = np.flatnonzero(~observed)
+    if method == "ngram":
+        texts = (companies.ticker.astype(str) + " " + companies.company_name.astype(str)).tolist()
+        tfidf = TfidfVectorizer(analyzer="char", ngram_range=(2, 5), min_df=1,
+                                lowercase=True, sublinear_tf=True)
+        tfidf.fit([text for text, is_historical in zip(texts, historical) if is_historical])
+        features = tfidf.transform(texts)
+        observed_ids = np.flatnonzero(observed)
+        similarities = cosine_similarity(features, features[historical])
+        historical_ids = np.flatnonzero(historical)
+        candidate_ids = np.intersect1d(observed_ids, historical_ids)
+        for j in cold:
+            sims = similarities[j, np.searchsorted(historical_ids, candidate_ids)]
+            nearest = int(np.argmax(sims))
+            if sims[nearest] <= 1e-12:
+                stock_cf[j] = prior
+            else:
+                stock_cf[j] = stock_cf[candidate_ids[nearest]]
+    elif method == "knn":
+        observed_ids = np.flatnonzero(observed)
+        k = min(int(knn_k), len(observed_ids))
+        for j in cold:
+            sims = embeddings[observed_ids] @ embeddings[j]
+            top = np.argsort(-sims, kind="stable")[:k]
+            weights = np.exp((sims[top] - sims[top].max()) / knn_tau)
+            weights /= weights.sum()
+            vector = weights @ stock_cf[observed_ids[top]]
+            stock_cf[j] = vector if np.linalg.norm(vector) > 1e-12 else prior
+    else:
+        raise ValueError(f"unknown cold-start method {method!r}")
+    return stock_cf
+
+
 def main():
     companies = pd.read_csv(ROOT / "data/companies.csv", dtype={"stock_id": str}).fillna("")
     managers = pd.read_csv(ROOT / "data/manager_info.csv", dtype={"manager_id": str})
@@ -90,10 +165,8 @@ def main():
     manager_index = {value: i for i, value in enumerate(manager_ids)}
     stock_index = {value: i for i, value in enumerate(stock_ids)}
 
-    # Count reported quarters, retaining counts for semantic manager profiles.
-    interaction_counts = np.zeros((len(manager_ids), len(stock_ids)), dtype=np.float64)
-    for row in holdings.itertuples(index=False):
-        interaction_counts[manager_index[row.manager_id], stock_index[row.stock_id]] += 1.0
+    # Count reported quarters (also the base for the BM25 weighting).
+    interaction_counts = profile_matrix(holdings, manager_index, stock_index, "count")
 
     # BM25 term weighting discounts broadly held stocks and normalizes manager
     # portfolio lengths. These settings were selected on 2025 time holdouts.
@@ -123,34 +196,21 @@ def main():
             semantic_components[j] *= -1.0
     stock_sem = (embeddings - semantic_mean) @ semantic_components.T
 
-    # A manager's semantic profile is the mean text embedding of its reported
-    # holdings, using the same quarter-count matrix available at the cutoff.
-    row_totals = interaction_counts.sum(axis=1, keepdims=True)
-    manager_profile = (interaction_counts @ embeddings) / np.maximum(row_totals, 1.0)
+    # A manager's semantic profile is the weighted mean text embedding of its
+    # reported holdings (weights: PROFILE_WEIGHT).
+    profile_weights = profile_matrix(holdings, manager_index, stock_index, PROFILE_WEIGHT)
+    row_totals = profile_weights.sum(axis=1, keepdims=True)
+    manager_profile = (profile_weights @ embeddings) / np.maximum(row_totals, 1e-12)
     manager_sem = (manager_profile - semantic_mean) @ semantic_components.T
 
-    # Cold-start collaborative coordinates copy the nearest historical stock
-    # by character n-gram similarity, then are shrunk (see COLD_CF_WEIGHT).
+    # Collaborative block for listings without holdings, then shrunk.
     observed = interaction_counts.sum(axis=0) > 0
-    texts = (companies.ticker.astype(str) + " " + companies.company_name.astype(str)).tolist()
-    tfidf = TfidfVectorizer(analyzer="char", ngram_range=(2, 5), min_df=1,
-                            lowercase=True, sublinear_tf=True)
-    tfidf.fit([text for text, is_historical in zip(texts, historical) if is_historical])
-    features = tfidf.transform(texts)
-    observed_ids = np.flatnonzero(observed)
-    similarities = cosine_similarity(features, features[historical])
-    historical_ids = np.flatnonzero(historical)
-    candidate_ids = np.intersect1d(observed_ids, historical_ids)
-    prior = stock_cf[observed].mean(axis=0)
-    for j in np.flatnonzero(~observed):
-        sims = similarities[j, np.searchsorted(historical_ids, candidate_ids)]
-        nearest = int(np.argmax(sims))
-        if sims[nearest] <= 1e-12:
-            stock_cf[j] = prior
-        else:
-            stock_cf[j] = stock_cf[candidate_ids[nearest]]
+    stock_cf = fill_cold_cf(stock_cf, observed, historical, companies, embeddings,
+                            COLD_METHOD, KNN_K, KNN_TAU)
     stock_cf = unit_rows(stock_cf)
     stock_cf[~observed] *= COLD_CF_WEIGHT
+    manager_cf = manager_cf * CF_BLOCK_WEIGHT
+    stock_cf = stock_cf * CF_BLOCK_WEIGHT
 
     manager_vectors = np.concatenate([manager_cf, unit_rows(manager_sem)], axis=1)
     stock_vectors = np.concatenate([stock_cf, unit_rows(stock_sem)], axis=1)
