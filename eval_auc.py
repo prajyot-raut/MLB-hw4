@@ -8,8 +8,8 @@ from make_vectors.py (which is not modified by it).
     python eval_auc.py --set cold_method=knn cold_w=0.6  # try a specific combination
 
 Settings you can --set (names mirror the constants in make_vectors.py):
-    cf_dim, cold_w, cold_method (ngram|knn), knn_k, knn_tau,
-    cf_block, profile (count|logvalue|sqrtshare|recency)
+    cf_dim, cold_w, cold_method (ngram|knn|ridge), knn_k, knn_tau, ridge_alpha,
+    cf_block, profile (count|logvalue|sqrtshare|recency), cf_weighting (count|recency)
 
 For each fold the vectors are REBUILT from holdings of earlier quarters only:
   fold A: train Q1+Q2 2025, evaluate at 2025-09-30
@@ -34,7 +34,8 @@ FOLDS = [(QUARTERS[:2], QUARTERS[2]), (QUARTERS[:3], QUARTERS[3])]
 def defaults():
     return {"cf_dim": mv.CF_DIM, "cold_w": mv.COLD_CF_WEIGHT, "cold_method": mv.COLD_METHOD,
             "knn_k": mv.KNN_K, "knn_tau": mv.KNN_TAU, "cf_block": mv.CF_BLOCK_WEIGHT,
-            "profile": mv.PROFILE_WEIGHT}
+            "profile": mv.PROFILE_WEIGHT, "ridge_alpha": mv.RIDGE_ALPHA,
+            "cf_weighting": mv.CF_WEIGHTING}
 
 
 def build_vectors(companies, managers, holdings, embeddings, P):
@@ -44,7 +45,7 @@ def build_vectors(companies, managers, holdings, embeddings, P):
     manager_index = {v: i for i, v in enumerate(managers.manager_id)}
     stock_index = {v: i for i, v in enumerate(companies.stock_id)}
 
-    counts = mv.profile_matrix(holdings, manager_index, stock_index, "count")
+    counts = mv.profile_matrix(holdings, manager_index, stock_index, P["cf_weighting"])
     df = (counts > 0).sum(axis=0)
     idf = np.log(1.0 + (len(manager_index) - df + 0.5) / (df + 0.5))
     lengths = counts.sum(axis=1)
@@ -72,7 +73,7 @@ def build_vectors(companies, managers, holdings, embeddings, P):
 
     observed = counts.sum(axis=0) > 0
     stock_cf = mv.fill_cold_cf(stock_cf, observed, historical, companies, embeddings,
-                               P["cold_method"], P["knn_k"], P["knn_tau"])
+                               P["cold_method"], P["knn_k"], P["knn_tau"], P["ridge_alpha"])
     stock_cf = mv.unit_rows(stock_cf)
     stock_cf[~observed] *= P["cold_w"]
     manager_cf = manager_cf * P["cf_block"]
@@ -195,16 +196,31 @@ def sweep_plan():
     return [(label, {**base, **over}) for label, over in plan]
 
 
+def sweep2_plan():
+    base = defaults()
+    plan = [("current", {})]
+    for alpha in (0.1, 1.0, 10.0):
+        for w in (0.15, 0.3, 0.6, 1.0):
+            plan.append((f"ridge alpha={alpha} cold_w={w}",
+                         {"cold_method": "ridge", "ridge_alpha": alpha, "cold_w": w}))
+    for dim in (6, 8, 12):
+        plan.append((f"ridge alpha=1 cold_w=0.6 cf_dim={dim}",
+                     {"cold_method": "ridge", "ridge_alpha": 1.0, "cold_w": 0.6, "cf_dim": dim}))
+    plan.append(("cf_weighting=recency", {"cf_weighting": "recency"}))
+    return [(label, {**base, **over}) for label, over in plan]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sweep", action="store_true", help="staged comparison of new options")
+    parser.add_argument("--sweep2", action="store_true", help="ridge cold-start, CF rank, recency")
     parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
                         help="override settings, e.g. cold_method=knn cold_w=0.6 profile=logvalue")
     args = parser.parse_args()
     data = load()
-    if args.sweep:
+    if args.sweep or args.sweep2:
         results = []
-        for label, P in sweep_plan():
+        for label, P in (sweep_plan() if args.sweep else sweep2_plan()):
             results.append((show(label, evaluate(data, P)), label))
         print("\nbest by mean of the three tests:")
         for mean, label in sorted(results, reverse=True)[:5]:

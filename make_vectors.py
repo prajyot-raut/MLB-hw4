@@ -29,9 +29,15 @@ COLD_CF_WEIGHT = 0.15
 #   "ngram": copy the stock whose ticker + name is the closest character match
 #   "knn"  : similarity-weighted average of the collaborative vectors of the
 #            KNN_K most text-similar observed stocks (softmax temperature KNN_TAU)
+#   "ridge": ridge regression from the text embedding to the collaborative
+#            vector, fitted on observed stocks (penalty RIDGE_ALPHA)
 COLD_METHOD = "ngram"
 KNN_K = 10
 KNN_TAU = 0.05
+RIDGE_ALPHA = 1.0
+# Quarter weights used in the holdings matrix behind the collaborative block:
+# "count" (each reported quarter counts 1) or "recency" (quarters weighted 1,2,3,4)
+CF_WEIGHTING = "count"
 # Multiplies the whole collaborative block (managers and stocks) relative to the
 # semantic block; 1.0 = equal weight.
 CF_BLOCK_WEIGHT = 1.0
@@ -117,7 +123,8 @@ def profile_matrix(holdings, manager_index, stock_index, mode):
     return out
 
 
-def fill_cold_cf(stock_cf, observed, historical, companies, embeddings, method, knn_k, knn_tau):
+def fill_cold_cf(stock_cf, observed, historical, companies, embeddings, method, knn_k, knn_tau,
+                 ridge_alpha=1.0):
     """Give stocks with no holdings a collaborative block (rows of unit length)."""
     stock_cf = stock_cf.copy()
     prior = stock_cf[observed].mean(axis=0)
@@ -149,6 +156,21 @@ def fill_cold_cf(stock_cf, observed, historical, companies, embeddings, method, 
             weights /= weights.sum()
             vector = weights @ stock_cf[observed_ids[top]]
             stock_cf[j] = vector if np.linalg.norm(vector) > 1e-12 else prior
+    elif method == "ridge":
+        # Minimise ||Y - X W||^2 + alpha ||W||^2 over observed stocks (X: centred
+        # text embeddings, Y: their collaborative vectors), solved in dual form.
+        observed_ids = np.flatnonzero(observed)
+        features = embeddings[observed_ids]
+        feature_mean = features.mean(axis=0)
+        centred = features - feature_mean
+        targets = stock_cf[observed_ids]
+        target_mean = targets.mean(axis=0)
+        gram = centred @ centred.T
+        coefficients = np.linalg.solve(gram + ridge_alpha * np.eye(len(observed_ids)),
+                                       targets - target_mean)
+        for j in cold:
+            vector = target_mean + ((embeddings[j] - feature_mean) @ centred.T) @ coefficients
+            stock_cf[j] = vector if np.linalg.norm(vector) > 1e-12 else prior
     else:
         raise ValueError(f"unknown cold-start method {method!r}")
     return stock_cf
@@ -166,7 +188,7 @@ def main():
     stock_index = {value: i for i, value in enumerate(stock_ids)}
 
     # Count reported quarters (also the base for the BM25 weighting).
-    interaction_counts = profile_matrix(holdings, manager_index, stock_index, "count")
+    interaction_counts = profile_matrix(holdings, manager_index, stock_index, CF_WEIGHTING)
 
     # BM25 term weighting discounts broadly held stocks and normalizes manager
     # portfolio lengths. These settings were selected on 2025 time holdouts.
@@ -206,7 +228,7 @@ def main():
     # Collaborative block for listings without holdings, then shrunk.
     observed = interaction_counts.sum(axis=0) > 0
     stock_cf = fill_cold_cf(stock_cf, observed, historical, companies, embeddings,
-                            COLD_METHOD, KNN_K, KNN_TAU)
+                            COLD_METHOD, KNN_K, KNN_TAU, RIDGE_ALPHA)
     stock_cf = unit_rows(stock_cf)
     stock_cf[~observed] *= COLD_CF_WEIGHT
     manager_cf = manager_cf * CF_BLOCK_WEIGHT
