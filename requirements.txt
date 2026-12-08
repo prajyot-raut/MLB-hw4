@@ -1,0 +1,9 @@
+numpy
+pandas
+scikit-learn
+pyarrow
+requests
+beautifulsoup4
+lxml
+torch
+sentence-transformers>=3
